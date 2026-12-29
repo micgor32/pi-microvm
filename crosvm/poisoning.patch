@@ -1,0 +1,159 @@
+From 973d0e6813e902bcd1018d88ce4b5ddacf2de5d6 Mon Sep 17 00:00:00 2001
+From: Michal Gorlas <michal.gorlas@9elements.com>
+Date: Tue, 29 Dec 2026 19:36:14 +0100
+Subject: [PATCH] virtio: add page poisoning
+
+Signed-off-by: Michal Gorlas <michal.gorlas@9elements.com>
+---
+ devices/src/virtio/balloon.rs                 | 12 +++++++++---
+ .../src/virtio/virtio_pci_common_config.rs    | 19 +++++++++++++++----
+ devices/src/virtio/virtio_pci_device.rs       |  3 ++-
+ 3 files changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/devices/src/virtio/balloon.rs b/devices/src/virtio/balloon.rs
+index 4dcbdf3ef..929057582 100644
+--- a/devices/src/virtio/balloon.rs
++++ b/devices/src/virtio/balloon.rs
+@@ -114,6 +114,8 @@ const VIRTIO_BALLOON_PF_SIZE: u64 = 1 << VIRTIO_BALLOON_PFN_SHIFT;
+ const VIRTIO_BALLOON_F_MUST_TELL_HOST: u32 = 0; // Tell before reclaiming pages
+ const VIRTIO_BALLOON_F_STATS_VQ: u32 = 1; // Stats reporting enabled
+ const VIRTIO_BALLOON_F_DEFLATE_ON_OOM: u32 = 2; // Deflate balloon on OOM
++const VIRTIO_BALLOON_F_FREE_PAGE_HINT: u32 = 3;  // VQ to report free pages
++const VIRTIO_BALLOON_F_PAGE_POISON: u32 = 4;    // GUest is using page poisoning
+ const VIRTIO_BALLOON_F_PAGE_REPORTING: u32 = 5; // Page reporting virtqueue
+                                                 // TODO(b/273973298): this should maybe be bit 6? to
+                                                 // be changed later
+@@ -153,6 +155,7 @@ struct BalloonState {
+     // Adjusted success/failure response is sent.
+     failable_update: bool,
+     pending_adjusted_responses: VecDeque<u32>,
++    poison_val: u32,
+ }
+ 
+ // The constants defining stats types in virtio_baloon_stat
+@@ -1214,7 +1217,7 @@ impl Balloon {
+             | 1 << VIRTIO_BALLOON_F_STATS_VQ
+             | 1 << VIRTIO_BALLOON_F_DEFLATE_ON_OOM
+             | enabled_features;
+-
++        
+         let mut queue_sizes = Vec::new();
+         queue_sizes.push(QUEUE_SIZE); // inflateq
+         queue_sizes.push(QUEUE_SIZE); // deflateq
+@@ -1223,6 +1226,7 @@ impl Balloon {
+         }
+         if features & (1 << VIRTIO_BALLOON_F_PAGE_REPORTING) != 0 {
+             queue_sizes.push(QUEUE_SIZE); // reporting_vq
++            features | 1 << VIRTIO_BALLOON_F_PAGE_POISON;
+         }
+         if features & (1 << VIRTIO_BALLOON_F_WS_REPORTING) != 0 {
+             queue_sizes.push(QUEUE_SIZE); // ws_data
+@@ -1236,6 +1240,7 @@ impl Balloon {
+             pending_adjusted_response_event: Event::new().map_err(BalloonError::CreatingEvent)?,
+             state: Arc::new(AsyncRwLock::new(BalloonState {
+                 num_pages: (init_balloon_size >> VIRTIO_BALLOON_PFN_SHIFT) as u32,
++                poison_val: 0,
+                 actual_pages: 0,
+                 failable_update: false,
+                 pending_adjusted_responses: VecDeque::new(),
+@@ -1262,7 +1267,7 @@ impl Balloon {
+             // for the virtio-balloon driver in the guest to deserialize the
+             // config correctly.
+             free_page_hint_cmd_id: 0.into(),
+-            poison_val: 0.into(),
++            poison_val: state.poison_val.into(),
+             ws_num_bins: self.ws_num_bins,
+             _reserved: [0, 0, 0],
+         }
+@@ -1430,6 +1435,7 @@ impl VirtioDevice for Balloon {
+         copy_config(config.as_mut_bytes(), offset, data, 0);
+         let mut state = block_on(self.state.lock());
+         state.actual_pages = config.actual.to_native();
++        state.poison_val = config.poison_val.to_native();
+ 
+         // If balloon has updated to the requested memory, let the hypervisor know.
+         if config.num_pages == config.actual {
+@@ -1456,7 +1462,7 @@ impl VirtioDevice for Balloon {
+             warn!("virtio_balloon got unknown feature ack {:x}", value);
+             value &= self.features;
+         }
+-        self.acked_features |= value;
++        self.acked_features = value;
+     }
+ 
+     fn activate(
+diff --git a/devices/src/virtio/virtio_pci_common_config.rs b/devices/src/virtio/virtio_pci_common_config.rs
+index b626b782d..466286ad2 100644
+--- a/devices/src/virtio/virtio_pci_common_config.rs
++++ b/devices/src/virtio/virtio_pci_common_config.rs
+@@ -41,6 +41,8 @@ pub struct VirtioPciCommonConfig {
+     pub driver_feature_select: u32,
+     pub queue_select: u16,
+     pub msix_config: u16,
++    #[serde(default)]
++    pub driver_features: u64,
+ }
+ 
+ impl VirtioPciCommonConfig {
+@@ -113,7 +115,13 @@ impl VirtioPciCommonConfig {
+ 
+     fn write_common_config_byte(&mut self, offset: u64, value: u8) {
+         match offset {
+-            0x14 => self.driver_status = value,
++            0x14 => {
++                self.driver_status = value;
++
++                if value == 0 {
++                    self.driver_features = 0;
++                }
++            }
+             _ => {
+                 warn!("invalid virtio config byt access: 0x{:x}", offset);
+             }
+@@ -191,10 +199,12 @@ impl VirtioPciCommonConfig {
+                 // Only 64 bits of features (2 pages) are defined for now, so limit
+                 // device_feature_select to avoid shifting by 64 or more bits.
+                 if self.driver_feature_select < 2 {
+-                    let features: u64 = (value as u64) << (self.driver_feature_select * 32);
+-                    device.ack_features(features);
++                    let shift = self.driver_feature_select * 32;
++                    let mask = 0xffff_ffffu64 << shift;
++                    self.driver_features = (self.driver_features & !mask) | ((value as u64) << shift);
++                    device.ack_features(self.driver_features);
+                     for queue in queues.iter_mut() {
+-                        queue.ack_features(features);
++                        queue.ack_features((value as u64) << shift);
+                     }
+                 } else {
+                     // The guest might try to write features outside of the first
+@@ -293,6 +303,7 @@ mod tests {
+             driver_feature_select: 0x0,
+             queue_select: 0xff,
+             msix_config: 0x00,
++            driver_features: 0x0,
+         };
+ 
+         let dev = &mut DummyDevice(DeviceType::Rng) as &mut dyn VirtioDevice;
+diff --git a/devices/src/virtio/virtio_pci_device.rs b/devices/src/virtio/virtio_pci_device.rs
+index 1fd6a95b3..562c8348a 100644
+--- a/devices/src/virtio/virtio_pci_device.rs
++++ b/devices/src/virtio/virtio_pci_device.rs
+@@ -523,6 +523,7 @@ impl VirtioPciDevice {
+                 driver_feature_select: 0,
+                 queue_select: 0,
+                 msix_config: VIRTIO_MSI_NO_VECTOR,
++                driver_features: 0,
+             },
+             iommu: None,
+             shared_memory_vm_memory_client,
+@@ -547,7 +548,7 @@ impl VirtioPciDevice {
+ 
+     /// Determines if the driver has requested the device reset itself
+     fn is_reset_requested(&self) -> bool {
+-        self.common_config.driver_status == DEVICE_RESET as u8
++        self.common_config.driver_status == DEVICE_RESET as u8 
+     }
+ 
+     fn add_settings_pci_capabilities(
+-- 
+2.56.1
